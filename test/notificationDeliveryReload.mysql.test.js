@@ -8,12 +8,14 @@
  * Uses a disposable probe table unique per run (created + dropped in-test) —
  * no migrations, no writes to notification_deliveries.
  *
- * Safety:
- * - Refuses to run when DB_ENV=production (no DDL/DML).
- * - Drops only the exact probe table created by this run.
+ * Safety (checked before any MySQL connection):
+ * - Requires RUN_NOTIFICATION_MYSQL_PROBE=1
+ * - Requires DB_ENV=development|test (skips missing/empty/production/unknown)
+ * - Drops only the exact probe table created by this run
  *
  * Run separately from DB-blocked unit suite:
- *   node --test test/notificationDeliveryReload.mysql.test.js
+ *   RUN_NOTIFICATION_MYSQL_PROBE=1 DB_ENV=development \
+ *     node --test test/notificationDeliveryReload.mysql.test.js
  */
 
 const assert = require('node:assert/strict')
@@ -22,6 +24,9 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { Sequelize, DataTypes, Op, QueryTypes } = require('sequelize')
 const { v4: uuidv4 } = require('uuid')
+const {
+  evaluateNotificationMysqlProbeGuard,
+} = require('./helpers/notificationMysqlProbeGuard')
 
 function loadBackendEnv() {
   const envPath = path.resolve(__dirname, '../.env')
@@ -45,10 +50,6 @@ function loadBackendEnv() {
 
 loadBackendEnv()
 
-function isProductionDbEnv() {
-  return String(process.env.DB_ENV || '').trim().toLowerCase() === 'production'
-}
-
 /** Unique, MySQL-safe identifier for this probe run only. */
 function createUniqueProbeTableName() {
   const suffix = `${Date.now().toString(36)}_${uuidv4().replace(/-/g, '').slice(0, 12)}`
@@ -56,11 +57,9 @@ function createUniqueProbeTableName() {
 }
 
 async function withMysqlReloadProbe(run) {
-  if (isProductionDbEnv()) {
-    return {
-      skipped: true,
-      reason: 'Refusing MySQL probe DDL/DML when DB_ENV=production',
-    }
+  const gate = evaluateNotificationMysqlProbeGuard(process.env)
+  if (!gate.ok) {
+    return { skipped: true, reason: gate.reason }
   }
 
   const host = process.env.DB_HOST || '127.0.0.1'
@@ -70,6 +69,12 @@ async function withMysqlReloadProbe(run) {
   const database = process.env.DB_NAME
   if (!username || !database) {
     return { skipped: true, reason: 'DB_USER/DB_NAME not configured' }
+  }
+
+  // Final gate check immediately before opening a connection.
+  const gateBeforeConnect = evaluateNotificationMysqlProbeGuard(process.env)
+  if (!gateBeforeConnect.ok) {
+    return { skipped: true, reason: gateBeforeConnect.reason }
   }
 
   const sequelize = new Sequelize(database, username, password, {
@@ -89,13 +94,11 @@ async function withMysqlReloadProbe(run) {
     }
   }
 
-  // Re-check after connect in case env was mutated — still before any DDL/DML.
-  if (isProductionDbEnv()) {
+  // Re-check after authenticate in case env was mutated — still before any DDL/DML.
+  const gateAfterAuth = evaluateNotificationMysqlProbeGuard(process.env)
+  if (!gateAfterAuth.ok) {
     await sequelize.close().catch(() => {})
-    return {
-      skipped: true,
-      reason: 'Refusing MySQL probe DDL/DML when DB_ENV=production',
-    }
+    return { skipped: true, reason: gateAfterAuth.reason }
   }
 
   const tableName = createUniqueProbeTableName()

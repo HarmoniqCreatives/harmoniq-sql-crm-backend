@@ -29,6 +29,7 @@ const UNIT_GLOBS = [
   'test/isolatedTestDb.unit.test.js',
   'test/notificationPushReliability.unit.test.js',
   'test/notificationPushReliability.lifecycle.unit.test.js',
+  'test/notificationMysqlProbeGuard.unit.test.js',
   'test/p2TenantSecurity.test.js',
   'test/metaP1Security.test.js',
 ]

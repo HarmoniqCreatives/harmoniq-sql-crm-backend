@@ -80,6 +80,61 @@ test('token length constant matches model width expectation', () => {
   assert.equal(MAX_TOKEN_LENGTH, 512)
 })
 
+test('computeRenewLockExpiresAt bumps same-second lease to avoid MySQL DATETIME no-op', () => {
+  const { computeRenewLockExpiresAt } = require('../src/services/notificationPushService')
+  const leaseMs = 60_000
+  const nowMs = Date.parse('2026-12-03T12:00:00.200Z')
+  const claimedExpires = new Date(nowMs + leaseMs) // same second as desired renew
+  const renewed = computeRenewLockExpiresAt(nowMs, leaseMs, claimedExpires)
+  assert.ok(renewed.getTime() > claimedExpires.getTime())
+  assert.equal(Math.floor(renewed.getTime() / 1000), Math.floor(claimedExpires.getTime() / 1000) + 1)
+
+  const laterNow = nowMs + 30_000
+  const laterDesired = computeRenewLockExpiresAt(laterNow, leaseMs, claimedExpires)
+  assert.equal(laterDesired.getTime(), laterNow + leaseMs)
+
+  const withoutCurrent = computeRenewLockExpiresAt(nowMs, leaseMs, null)
+  assert.equal(withoutCurrent.getTime(), nowMs + leaseMs)
+})
+
+test('lease renew diagnostic summarizes lockToken presence without exposing values', () => {
+  const {
+    summarizeClaimedLockToken,
+    buildLeaseRenewFailureDiagnostic,
+  } = require('../src/services/notificationPushService')
+
+  assert.deepEqual(summarizeClaimedLockToken(null), { present: false, length: 0 })
+  assert.deepEqual(summarizeClaimedLockToken(''), { present: false, length: 0 })
+  assert.deepEqual(summarizeClaimedLockToken('a'.repeat(36)), { present: true, length: 36 })
+  assert.equal(summarizeClaimedLockToken(Buffer.alloc(16)).length, -1)
+
+  const secret = '11111111-2222-3333-4444-555555555555'
+  const diag = buildLeaseRenewFailureDiagnostic({
+    workerId: 'host:1:push',
+    deliveryId: 'del-1',
+    memoryLockToken: secret,
+    renewUpdatedCount: 0,
+    dbRowFound: true,
+    dbStatus: 'processing',
+    dbLockTokenLength: 36,
+    dbLockTokenMatchesMemory: false,
+  })
+  assert.equal(diag.event, 'notification_push_lease_renew_failed')
+  assert.equal(diag.workerId, 'host:1:push')
+  assert.equal(diag.deliveryId, 'del-1')
+  assert.equal(diag.memoryLockTokenPresent, true)
+  assert.equal(diag.memoryLockTokenLength, 36)
+  assert.equal(diag.renewUpdatedCount, 0)
+  assert.equal(diag.dbRowFound, true)
+  assert.equal(diag.dbStatus, 'processing')
+  assert.equal(diag.dbLockTokenLength, 36)
+  assert.equal(diag.dbLockTokenMatchesMemory, false)
+  const serialized = JSON.stringify(diag)
+  assert.equal(serialized.includes(secret), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(diag, 'lockToken'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(diag, 'memoryLockToken'), false)
+})
+
 test('provider timeout is always strictly below lease (defaults + unsafe env clamp)', () => {
   const {
     getTimeoutLeaseInvariant,

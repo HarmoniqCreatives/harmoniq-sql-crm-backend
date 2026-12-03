@@ -788,7 +788,15 @@ describe('lease ownership (mocked — not live MySQL concurrency)', () => {
     installProcessModels()
     let sendCalls = 0
     mock.method(push, 'claimQueuedDeliveries', async () => [baseDelivery()])
-    mock.method(push, 'renewDeliveryLease', async () => ({ renewed: false }))
+    mock.method(push, 'renewDeliveryLease', async () => ({ renewed: false, updatedCount: 0 }))
+    mock.method(push, 'inspectDeliveryLeaseAgainstClaim', async () => ({
+      dbRowFound: true,
+      dbStatus: 'processing',
+      dbLockTokenLength: 36,
+      dbLockTokenMatchesMemory: false,
+      memoryLockTokenPresent: true,
+      memoryLockTokenLength: 36,
+    }))
     mock.method(push, 'sendExpoPush', async () => {
       sendCalls += 1
       return { ok: true, providerMessageId: 'x' }
@@ -808,7 +816,7 @@ describe('lease ownership (mocked — not live MySQL concurrency)', () => {
     installProcessModels()
     let sendCalls = 0
     mock.method(push, 'claimQueuedDeliveries', async () => [baseDelivery()])
-    mock.method(push, 'renewDeliveryLease', async () => ({ renewed: true }))
+    mock.method(push, 'renewDeliveryLease', async () => ({ renewed: true, updatedCount: 1 }))
     mock.method(push, 'sendExpoPush', async () => {
       sendCalls += 1
       return { ok: true, providerMessageId: 'msg-1' }
@@ -844,5 +852,51 @@ describe('lease ownership (mocked — not live MySQL concurrency)', () => {
     )
     assert.equal(failure.finalized, false)
     assert.equal(failure.permanent, true)
+  })
+
+  test('renewDeliveryLease bumps same-second expiry and keeps ownership where', async () => {
+    const leaseMs = 60_000
+    process.env.NOTIFICATION_PUSH_LEASE_MS = String(leaseMs)
+    const nowMs = Date.now()
+    const claimedExpires = new Date(nowMs + leaseMs)
+    let captured = null
+    modelsApi.getModels = () => ({
+      NotificationDelivery: {
+        update: async (values, options) => {
+          captured = { values, options }
+          return [1]
+        },
+      },
+    })
+
+    const delivery = {
+      id: 'del-1',
+      lockToken: 'lock-owner-1',
+      status: notificationDeliveryStatuses.processing,
+      lockExpiresAt: claimedExpires,
+    }
+    const result = await push.renewDeliveryLease(delivery)
+    assert.equal(result.renewed, true)
+    assert.equal(result.updatedCount, 1)
+    assert.ok(captured.values.lockExpiresAt.getTime() > claimedExpires.getTime())
+    assert.equal(captured.options.where.id, 'del-1')
+    assert.equal(captured.options.where.lockToken, 'lock-owner-1')
+    assert.equal(captured.options.where.status, notificationDeliveryStatuses.processing)
+    assert.equal(delivery.lockExpiresAt.getTime(), captured.values.lockExpiresAt.getTime())
+  })
+
+  test('renewDeliveryLease still fails on genuine ownership miss', async () => {
+    modelsApi.getModels = () => ({
+      NotificationDelivery: {
+        update: async () => [0],
+      },
+    })
+    const result = await push.renewDeliveryLease({
+      id: 'del-1',
+      lockToken: 'stale-lock',
+      lockExpiresAt: new Date(Date.now() + 60_000),
+    })
+    assert.equal(result.renewed, false)
+    assert.equal(result.updatedCount, 0)
   })
 })

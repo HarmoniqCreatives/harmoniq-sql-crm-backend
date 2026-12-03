@@ -40,6 +40,109 @@ const DEFAULT_RECONCILE_LOOKBACK_HOURS = 24
 const DEFAULT_RECONCILE_BATCH = 50
 const MAX_TOKEN_LENGTH = 512
 
+/**
+ * Safe lockToken summary for diagnostics — never returns or logs the token value.
+ * @param {unknown} lockToken
+ * @returns {{ present: boolean, length: number }}
+ */
+function summarizeClaimedLockToken(lockToken) {
+  if (lockToken == null) {
+    return { present: false, length: 0 }
+  }
+  if (typeof lockToken === 'string') {
+    return { present: lockToken.length > 0, length: lockToken.length }
+  }
+  // Unexpected types (Buffer/object) — report presence only, never coerce into logs.
+  return { present: true, length: -1 }
+}
+
+/**
+ * Builds a JSON-serializable lease-renew failure diagnostic (no secrets).
+ * @param {{
+ *   workerId: string,
+ *   deliveryId: string,
+ *   memoryLockToken: unknown,
+ *   renewUpdatedCount: number,
+ *   dbStatus?: string | null,
+ *   dbLockTokenLength?: number | null,
+ *   dbLockTokenMatchesMemory?: boolean | null,
+ *   dbRowFound?: boolean,
+ * }} input
+ */
+function buildLeaseRenewFailureDiagnostic(input) {
+  const memory = summarizeClaimedLockToken(input.memoryLockToken)
+  return {
+    event: 'notification_push_lease_renew_failed',
+    workerId: String(input.workerId || ''),
+    deliveryId: String(input.deliveryId || ''),
+    memoryLockTokenPresent: memory.present,
+    memoryLockTokenLength: memory.length,
+    renewUpdatedCount: Number(input.renewUpdatedCount) || 0,
+    dbRowFound: input.dbRowFound === true,
+    dbStatus: input.dbStatus == null ? null : String(input.dbStatus),
+    dbLockTokenLength: input.dbLockTokenLength == null
+      ? null
+      : Number(input.dbLockTokenLength),
+    dbLockTokenMatchesMemory: input.dbLockTokenMatchesMemory == null
+      ? null
+      : Boolean(input.dbLockTokenMatchesMemory),
+    reason: 'lost_lock_or_not_processing',
+  }
+}
+
+/**
+ * Read-only ownership check after a failed renew. Compares DB lockToken to the
+ * claimed in-memory value without selecting the token into application logs.
+ * @param {{ id?: string, lockToken?: unknown }} delivery
+ */
+async function inspectDeliveryLeaseAgainstClaim(delivery) {
+  const memory = summarizeClaimedLockToken(delivery?.lockToken)
+  if (!delivery?.id) {
+    return {
+      dbRowFound: false,
+      dbStatus: null,
+      dbLockTokenLength: null,
+      dbLockTokenMatchesMemory: null,
+      memoryLockTokenPresent: memory.present,
+      memoryLockTokenLength: memory.length,
+    }
+  }
+  const { sequelize } = getModels()
+  const memoryToken = delivery.lockToken == null ? null : String(delivery.lockToken)
+  const rows = await sequelize.query(
+    `SELECT status AS dbStatus,
+            CASE WHEN lockToken IS NULL THEN 0 ELSE CHAR_LENGTH(lockToken) END AS dbLockTokenLength,
+            CASE WHEN lockToken <=> ? THEN 1 ELSE 0 END AS dbLockTokenMatchesMemory
+     FROM notification_deliveries
+     WHERE id = ?
+     LIMIT 1`,
+    {
+      // Token used only as a bound parameter for equality — never written to logs.
+      replacements: [memoryToken, String(delivery.id)],
+      type: QueryTypes.SELECT,
+    },
+  )
+  const row = Array.isArray(rows) ? rows[0] : null
+  if (!row) {
+    return {
+      dbRowFound: false,
+      dbStatus: null,
+      dbLockTokenLength: null,
+      dbLockTokenMatchesMemory: null,
+      memoryLockTokenPresent: memory.present,
+      memoryLockTokenLength: memory.length,
+    }
+  }
+  return {
+    dbRowFound: true,
+    dbStatus: row.dbStatus == null ? null : String(row.dbStatus),
+    dbLockTokenLength: Number(row.dbLockTokenLength) || 0,
+    dbLockTokenMatchesMemory: Number(row.dbLockTokenMatchesMemory) === 1,
+    memoryLockTokenPresent: memory.present,
+    memoryLockTokenLength: memory.length,
+  }
+}
+
 function readLeaseMs() {
   const raw = Number(process.env.NOTIFICATION_PUSH_LEASE_MS)
   if (Number.isFinite(raw) && raw >= 10_000) return raw
@@ -715,14 +818,51 @@ async function claimQueuedDeliveries(limit = 40) {
 }
 
 /**
+ * Next lockExpiresAt for lease renewal.
+ *
+ * MySQL DATETIME is second-precision and, without CLIENT_FOUND_ROWS, UPDATE returns
+ * affectedRows=0 when SET values are unchanged. Claim and renew both use
+ * `now + leaseMs`; when they land in the same second the renew no-ops and was
+ * misread as a lost lock. Advance at least one second past the claimed expiry
+ * (from the in-memory instance — no extra SELECT) while still preferring the
+ * configured lease horizon when it is already later.
+ *
+ * @param {number} nowMs
+ * @param {number} leaseMs
+ * @param {Date|string|number|null|undefined} currentExpiresAt
+ * @returns {Date}
+ */
+function computeRenewLockExpiresAt(nowMs, leaseMs, currentExpiresAt) {
+  const desiredMs = Number(nowMs) + Number(leaseMs)
+  let nextMs = desiredMs
+  if (currentExpiresAt != null) {
+    const current = new Date(currentExpiresAt)
+    if (!Number.isNaN(current.getTime())) {
+      // Compare at whole-second resolution to match MySQL DATETIME storage.
+      const currentSec = Math.floor(current.getTime() / 1000)
+      const desiredSec = Math.floor(desiredMs / 1000)
+      if (desiredSec <= currentSec) {
+        nextMs = (currentSec + 1) * 1000
+      }
+    }
+  }
+  return new Date(nextMs)
+}
+
+/**
  * Extend lease while still holding lockToken (provider call in progress).
+ * @returns {{ renewed: boolean, updatedCount: number }}
  */
 async function renewDeliveryLease(delivery) {
   if (!delivery || !delivery.id || !delivery.lockToken) {
-    return { renewed: false }
+    return { renewed: false, updatedCount: 0 }
   }
   const { NotificationDelivery } = getModels()
-  const lockExpiresAt = new Date(Date.now() + readLeaseMs())
+  const lockExpiresAt = computeRenewLockExpiresAt(
+    Date.now(),
+    readLeaseMs(),
+    delivery.lockExpiresAt,
+  )
   const [updated] = await NotificationDelivery.update({ lockExpiresAt }, {
     where: {
       id: delivery.id,
@@ -730,10 +870,11 @@ async function renewDeliveryLease(delivery) {
       status: notificationDeliveryStatuses.processing,
     },
   })
-  if (updated) {
+  const updatedCount = Number(updated) || 0
+  if (updatedCount > 0) {
     delivery.lockExpiresAt = lockExpiresAt
   }
-  return { renewed: updated > 0 }
+  return { renewed: updatedCount > 0, updatedCount }
 }
 
 async function finalizeDeliverySuccess(delivery, providerMessageId) {
@@ -870,14 +1011,39 @@ async function processQueuedDeliveries(limit = 40) {
     if (!renewResult || !renewResult.renewed) {
       // Ownership lost (reclaimed / wrong status / missing lockToken) — do not send.
       skippedLease += 1
+      let leaseDiag = {
+        dbRowFound: false,
+        dbStatus: null,
+        dbLockTokenLength: null,
+        dbLockTokenMatchesMemory: null,
+      }
+      try {
+        leaseDiag = await self.inspectDeliveryLeaseAgainstClaim(delivery)
+      } catch (diagError) {
+        console.warn(JSON.stringify({
+          event: 'notification_push_lease_renew_diag_failed',
+          workerId: WORKER_ID,
+          deliveryId: delivery.id,
+          message: String(diagError && diagError.message ? diagError.message : diagError).slice(0, 120),
+        }))
+      }
       console.warn(JSON.stringify({
-        event: 'notification_push_lease_renew_failed',
-        deliveryId: delivery.id,
+        ...buildLeaseRenewFailureDiagnostic({
+          workerId: WORKER_ID,
+          deliveryId: delivery.id,
+          memoryLockToken: delivery.lockToken,
+          renewUpdatedCount: renewResult && renewResult.updatedCount != null
+            ? renewResult.updatedCount
+            : 0,
+          dbRowFound: leaseDiag.dbRowFound,
+          dbStatus: leaseDiag.dbStatus,
+          dbLockTokenLength: leaseDiag.dbLockTokenLength,
+          dbLockTokenMatchesMemory: leaseDiag.dbLockTokenMatchesMemory,
+        }),
         notificationId: delivery.notificationId,
         deviceTokenId: delivery.deviceTokenId,
         companyId: notification.companyId,
         userId: notification.userId,
-        reason: 'lost_lock_or_not_processing',
       }))
       continue
     }
@@ -957,6 +1123,10 @@ module.exports = {
   PROVIDER_TIMEOUT_SAFETY_MARGIN_MS,
   DEFAULT_LEASE_MS,
   DEFAULT_PROVIDER_TIMEOUT_MS,
+  summarizeClaimedLockToken,
+  buildLeaseRenewFailureDiagnostic,
+  inspectDeliveryLeaseAgainstClaim,
+  computeRenewLockExpiresAt,
   isExpoToken,
   resolveProvider,
   stringDataPayload,
